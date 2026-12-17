@@ -1,0 +1,2398 @@
+"""
+CS2 match hub — local server.
+
+Serves the static frontend and a small JSON API that proxies the public
+cybersport.ru JSON:API endpoints (matches, match details, images).
+
+Run:  python server.py  ->  http://localhost:8765
+Only the Python standard library is used.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+WEB_DIR = os.path.join(ROOT, "web")
+HOST = os.environ.get("FRAGWIRE_HOST", "127.0.0.1")
+PORT = int(os.environ.get("FRAGWIRE_PORT", "8765"))
+
+CS2_DISCIPLINE = "22"
+IMG_PREFIX = "https://images.cybersport.ru/images/as-is/plain/"
+ALLOWED_IMG_HOST = "images.cybersport.ru"
+
+UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+# Liquipedia requires an identifiable user agent and asks for gentle polling.
+LP_UA = "FRAGWIRE-CS2-Tracker/1.0 (local hobby project; Python urllib)"
+LP_SITE = "https://liquipedia.net"
+LP_API = LP_SITE + "/counterstrike/api.php"
+LP_PAGE = "Liquipedia:Matches"
+LP_TTL = 180
+
+FEED_TTL = 20          # seconds before the feed is refetched
+DETAIL_TTL = 300       # match details live longer
+IMG_TTL = 3600
+LOCK = threading.RLock()
+
+
+# --------------------------------------------------------------------------
+# upstream helpers
+# --------------------------------------------------------------------------
+
+def fetch_json(url: str, timeout: int = 20):
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": UA,
+            "Accept": "application/vnd.api+json, application/json",
+            "Referer": "https://www.cybersport.ru/matches/cs2",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8", "replace"))
+
+
+def fetch_image(path: str) -> bytes:
+    url = IMG_PREFIX + path.lstrip("/")
+    req = urllib.request.Request(url, headers={"User-Agent": UA})
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return resp.read()
+
+
+def fetch_liquipedia_html() -> str:
+    query = urllib.parse.urlencode(
+        {"action": "parse", "format": "json", "prop": "text", "page": LP_PAGE}
+    )
+    req = urllib.request.Request(
+        f"{LP_API}?{query}",
+        headers={
+            "User-Agent": LP_UA,
+            "Accept": "application/json",
+            "Accept-Encoding": "gzip",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        raw = resp.read()
+        if resp.headers.get("Content-Encoding") == "gzip":
+            import gzip
+
+            raw = gzip.decompress(raw)
+    payload = json.loads(raw.decode("utf-8", "replace"))
+    return ((payload.get("parse") or {}).get("text") or {}).get("*") or ""
+
+
+def fetch_liquipedia_image(path: str) -> bytes:
+    url = LP_SITE + "/" + path.lstrip("/")
+    req = urllib.request.Request(url, headers={"User-Agent": LP_UA})
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        return resp.read()
+
+
+# --------------------------------------------------------------------------
+# cache
+# --------------------------------------------------------------------------
+
+class Cache:
+    def __init__(self):
+        self.store = {}
+
+    def get(self, key):
+        """Return the stored value or None (never the raw tuple)."""
+        with LOCK:
+            item = self.store.get(key)
+            return item[1] if item else None
+
+    def set(self, key, value, ttl):
+        with LOCK:
+            self.store[key] = (time.time(), value, ttl)
+
+    def fresh(self, key):
+        with LOCK:
+            item = self.store.get(key)
+            if not item:
+                return None, None
+            ts, value, ttl = item
+            if time.time() - ts < ttl:
+                return value, ts
+            return value, ts  # stale, caller decides
+
+    def delete(self, key):
+        with LOCK:
+            self.store.pop(key, None)
+
+
+CACHE = Cache()
+IMG_CACHE = {}
+
+EMBEDDED = {
+    "index.html": r"""
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FRAGWIRE — матчи Counter-Strike 2 онлайн</title>
+<meta name="description" content="Матчи по CS2 в реальном времени: live-счёт, расписание, результаты и статистика игроков.">
+<link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/assets/app.css">
+</head>
+<body>
+
+<header class="topbar">
+  <div class="topbar__inner">
+    <a class="brand" href="/">
+      <svg class="brand__mark" viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M12 1.6 3.4 6.2v7.1c0 4.6 3.6 8.4 8.6 9.1 5-.7 8.6-4.5 8.6-9.1V6.2L12 1.6Z" fill="none" stroke="currentColor" stroke-width="1.4"/>
+        <path d="M12 6.4v11.2M6.6 12h10.8" stroke="currentColor" stroke-width="1.4"/>
+        <circle cx="12" cy="12" r="2.6" fill="none" stroke="currentColor" stroke-width="1.4"/>
+      </svg>
+      <span class="brand__text">
+        <b>FRAGWIRE</b>
+        <i>CS2 match tracker</i>
+      </span>
+    </a>
+
+    <nav class="tabs" id="tabs">
+      <button class="tab is-active" data-tab="live">Live <span class="tab__count" id="count-live">0</span></button>
+      <button class="tab" data-tab="upcoming">Расписание <span class="tab__count" id="count-upcoming">0</span></button>
+      <button class="tab" data-tab="results">Результаты <span class="tab__count" id="count-results">0</span></button>
+      <button class="tab" data-tab="players">Игроки</button>
+    </nav>
+
+    <div class="topbar__tools">
+      <label class="search">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="9" cy="9" r="5.4" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="m13.4 13.4 3.4 3.4" stroke="currentColor" stroke-width="1.6"/></svg>
+        <input id="search" type="search" placeholder="Команда, турнир" autocomplete="off">
+      </label>
+      <button class="iconbtn" id="refresh" title="Обновить сейчас">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M16.2 8.4A6.4 6.4 0 1 0 15 13.6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><path d="M16.6 4.6v4.2h-4.2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+    </div>
+  </div>
+
+  <div class="statusbar">
+    <div class="statusbar__inner">
+      <span class="pulse" id="live-dot" hidden><i></i>LIVE</span>
+      <span class="status" id="status">Загрузка данных…</span>
+      <span class="status status--muted" id="updated"></span>
+      <span class="status status--muted status--right" id="source">Данные: cybersport.ru · расписание: Liquipedia</span>
+    </div>
+  </div>
+</header>
+
+<main class="layout">
+  <section class="col col--main">
+    <div class="ticker" id="ticker" hidden>
+      <div class="ticker__label">В эфире</div>
+      <div class="ticker__track" id="ticker-track"></div>
+    </div>
+
+    <div class="panel">
+      <div class="panel__head">
+        <h2 id="panel-title">Матчи в эфире</h2>
+        <div class="panel__meta" id="panel-meta"></div>
+      </div>
+      <div class="list" id="list" role="list"></div>
+      <div class="empty" id="empty" hidden></div>
+    </div>
+
+    <section class="panel panel--detail" id="detail" hidden>
+      <div class="panel__head">
+        <h2 id="detail-title">Матч</h2>
+        <button class="iconbtn iconbtn--plain" id="detail-close" title="Закрыть">
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m5.5 5.5 9 9m0-9-9 9" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+        </button>
+      </div>
+      <div class="detail" id="detail-body"></div>
+    </section>
+  </section>
+
+  <aside class="col col--side">
+    <section class="panel">
+      <div class="panel__head"><h2>Рейтинг игроков</h2><span class="panel__meta">последние матчи</span></div>
+      <ol class="rank" id="rank"></ol>
+    </section>
+
+    <section class="panel">
+      <div class="panel__head"><h2>Турниры</h2><span class="panel__meta">призовой фонд</span></div>
+      <ul class="tours" id="tours"></ul>
+    </section>
+
+    <section class="panel panel--note">
+      <p>Данные подтягиваются с публичного API киберспортивного портала и обновляются каждые 20 секунд. Счёт и статус live-матчей меняются без перезагрузки страницы.</p>
+    </section>
+  </aside>
+</main>
+
+<footer class="footer">
+  <span>FRAGWIRE · локальный трекер матчей CS2</span>
+  <span>Не является официальным сайтом HLTV или Valve</span>
+</footer>
+
+<script src="/assets/app.js"></script>
+</body>
+</html>
+""",
+    "assets/app.css": r"""
+:root {
+  --bg: #0d0f12;
+  --bg-2: #12151a;
+  --panel: #161a20;
+  --panel-2: #1b2027;
+  --line: #242a33;
+  --line-soft: #1e242c;
+  --text: #e7eaee;
+  --text-2: #9aa3af;
+  --text-3: #6b7480;
+  --accent: #ff6a2b;
+  --accent-dim: #3a2317;
+  --live: #e5484d;
+  --win: #4cc38a;
+  --radius: 3px;
+  --mono: "JetBrains Mono", "Consolas", "SFMono-Regular", ui-monospace, monospace;
+}
+
+* { box-sizing: border-box; }
+
+[hidden] { display: none !important; }
+
+html, body {
+  margin: 0;
+  padding: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 14px/1.45 "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+a { color: inherit; text-decoration: none; }
+button { font: inherit; color: inherit; }
+
+/* ---------- top bar ---------- */
+
+.topbar {
+  position: sticky;
+  top: 0;
+  z-index: 40;
+  background: var(--bg-2);
+  border-bottom: 1px solid var(--line);
+}
+
+.topbar__inner {
+  display: flex;
+  align-items: center;
+  gap: 22px;
+  max-width: 1280px;
+  margin: 0 auto;
+  padding: 0 16px;
+  min-height: 56px;
+}
+
+.brand { display: flex; align-items: center; gap: 10px; color: var(--text); }
+.brand__mark { width: 24px; height: 24px; color: var(--accent); flex: none; }
+.brand__text { display: flex; flex-direction: column; line-height: 1.05; }
+.brand__text b { font-size: 15px; letter-spacing: .14em; font-weight: 700; }
+.brand__text i {
+  font-style: normal;
+  font-size: 10px;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+  color: var(--text-3);
+}
+
+.tabs { display: flex; gap: 2px; flex: 1; }
+.tab {
+  position: relative;
+  background: none;
+  border: 0;
+  padding: 18px 14px 16px;
+  color: var(--text-2);
+  cursor: pointer;
+  font-size: 13px;
+  letter-spacing: .02em;
+  white-space: nowrap;
+}
+.tab:hover { color: var(--text); }
+.tab.is-active { color: var(--text); }
+.tab.is-active::after {
+  content: "";
+  position: absolute;
+  left: 10px; right: 10px; bottom: 0;
+  height: 2px;
+  background: var(--accent);
+}
+.tab__count {
+  margin-left: 6px;
+  padding: 1px 5px;
+  border-radius: 2px;
+  background: var(--panel-2);
+  color: var(--text-3);
+  font-family: var(--mono);
+  font-size: 11px;
+}
+.tab.is-active .tab__count { color: var(--accent); background: var(--accent-dim); }
+
+.topbar__tools { display: flex; align-items: center; gap: 8px; }
+
+.search {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  height: 32px;
+  padding: 0 10px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  color: var(--text-3);
+}
+.search svg { width: 15px; height: 15px; flex: none; }
+.search input {
+  width: 170px;
+  background: none;
+  border: 0;
+  outline: none;
+  color: var(--text);
+  font-size: 13px;
+}
+.search input::placeholder { color: var(--text-3); }
+
+.iconbtn {
+  display: grid;
+  place-items: center;
+  width: 32px; height: 32px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  color: var(--text-2);
+  cursor: pointer;
+}
+.iconbtn:hover { color: var(--text); border-color: #333b46; }
+.iconbtn svg { width: 17px; height: 17px; }
+.iconbtn--plain { background: none; border-color: transparent; }
+.iconbtn.is-spinning svg { animation: spin .8s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+
+.statusbar { border-top: 1px solid var(--line-soft); background: #101318; }
+.statusbar__inner {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  max-width: 1280px;
+  margin: 0 auto;
+  padding: 6px 16px;
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+.status--right { margin-left: auto; }
+.status--muted { color: var(--text-3); }
+.status.is-error { color: var(--live); }
+
+.pulse {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--live);
+  font-weight: 700;
+  letter-spacing: .1em;
+  font-size: 10.5px;
+}
+.pulse i {
+  width: 7px; height: 7px;
+  border-radius: 50%;
+  background: var(--live);
+  animation: blink 1.6s ease-in-out infinite;
+}
+@keyframes blink { 50% { opacity: .25; } }
+
+/* ---------- layout ---------- */
+
+.layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 320px;
+  gap: 16px;
+  max-width: 1280px;
+  margin: 16px auto 24px;
+  padding: 0 16px;
+  align-items: start;
+}
+.col { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+
+.panel {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+.panel__head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel-2);
+}
+.panel__head h2 {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: .1em;
+  text-transform: uppercase;
+  color: var(--text);
+}
+.panel__meta { font-size: 11.5px; color: var(--text-3); }
+.panel--note { padding: 12px 14px; }
+.panel--note p { margin: 0; font-size: 12px; color: var(--text-3); line-height: 1.5; }
+
+/* ---------- ticker ---------- */
+
+.ticker {
+  display: flex;
+  align-items: stretch;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-left: 2px solid var(--live);
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+.ticker__label {
+  display: flex;
+  align-items: center;
+  padding: 0 12px;
+  background: #1d1214;
+  color: var(--live);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: .12em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+.ticker__track { display: flex; overflow-x: auto; scrollbar-width: thin; }
+.ticker__item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 14px;
+  border-right: 1px solid var(--line-soft);
+  cursor: pointer;
+  white-space: nowrap;
+  font-size: 12.5px;
+}
+.ticker__item:hover { background: var(--panel-2); }
+.ticker__item b { font-weight: 600; }
+.ticker__score { font-family: var(--mono); color: var(--accent); }
+.ticker__stage { color: var(--text-3); font-size: 11.5px; }
+
+/* ---------- match list ---------- */
+
+.list { display: flex; flex-direction: column; }
+
+.match {
+  display: grid;
+  grid-template-columns: 92px minmax(0, 1fr) 128px 96px;
+  align-items: center;
+  gap: 12px;
+  padding: 9px 14px;
+  border-bottom: 1px solid var(--line-soft);
+  cursor: pointer;
+  transition: background .12s ease;
+}
+.match:last-child { border-bottom: 0; }
+.match:hover { background: var(--panel-2); }
+.match.is-open { background: #191e25; box-shadow: inset 2px 0 0 var(--accent); }
+.match.is-flash { animation: flash 1.4s ease-out; }
+@keyframes flash {
+  0% { background: #23301f; }
+  100% { background: transparent; }
+}
+
+.match__time {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--text-2);
+}
+.match__time b { font-size: 13px; color: var(--text); font-weight: 500; }
+.match__time span { font-size: 10.5px; color: var(--text-3); letter-spacing: .02em; }
+.match__time .live-tag {
+  color: var(--live);
+  font-weight: 700;
+  letter-spacing: .1em;
+  font-size: 10.5px;
+}
+
+.teams { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.team { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.team__logo {
+  width: 20px; height: 20px;
+  object-fit: contain;
+  flex: none;
+  background: #10141a;
+  border-radius: 2px;
+}
+.team__logo--empty {
+  display: grid;
+  place-items: center;
+  font-size: 9px;
+  color: var(--text-3);
+  font-family: var(--mono);
+}
+.team__name {
+  font-size: 13.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.team.is-loser .team__name { color: var(--text-3); }
+.team.is-winner .team__name { color: var(--text); font-weight: 600; }
+.team__form { display: flex; gap: 2px; margin-left: 2px; }
+.team__form i { width: 3px; height: 10px; background: var(--line); border-radius: 1px; }
+.team__form i.w { background: var(--win); }
+.team__form i.l { background: #6b3236; }
+
+.match__event {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.match__tournament {
+  font-size: 12px;
+  color: var(--text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.match__tags { display: flex; gap: 5px; align-items: center; }
+.tag {
+  padding: 1px 5px;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  font-size: 10px;
+  letter-spacing: .04em;
+  color: var(--text-3);
+  font-family: var(--mono);
+  white-space: nowrap;
+}
+.tag--major { color: #f0b429; border-color: #4a3a12; background: #1e1808; }
+.tag--live { color: var(--live); border-color: #4a1c1e; background: #1d1214; }
+.tag--replay { color: #7aa2f7; border-color: #22304d; background: #141a26; }
+
+.match__score {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  font-family: var(--mono);
+  font-size: 15px;
+  color: var(--text);
+}
+.match__score span.is-win { color: var(--win); }
+.match__score .dash { color: var(--text-3); }
+.match__score--muted { color: var(--text-3); font-size: 12px; align-items: center; }
+
+.empty {
+  padding: 40px 16px;
+  text-align: center;
+  color: var(--text-3);
+  font-size: 13px;
+}
+.empty b { display: block; color: var(--text-2); margin-bottom: 6px; font-weight: 600; }
+
+.skeleton {
+  height: 46px;
+  border-bottom: 1px solid var(--line-soft);
+  background: linear-gradient(90deg, #161a20 25%, #1c222a 50%, #161a20 75%);
+  background-size: 400% 100%;
+  animation: shimmer 1.3s linear infinite;
+}
+@keyframes shimmer { to { background-position: -100% 0; } }
+
+/* ---------- detail ---------- */
+
+.detail { padding: 14px; }
+.detail__head {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--line-soft);
+  margin-bottom: 12px;
+  flex-wrap: wrap;
+}
+.detail__score { font-family: var(--mono); font-size: 22px; }
+.detail__maps { display: flex; gap: 8px; flex-wrap: wrap; margin-left: auto; }
+.map {
+  padding: 4px 8px;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  font-size: 11.5px;
+  color: var(--text-2);
+}
+.map b { color: var(--text); font-family: var(--mono); margin-left: 6px; }
+
+.roster { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.roster__team { min-width: 0; }
+.roster__title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+  margin-bottom: 6px;
+}
+.roster__title img { width: 18px; height: 18px; object-fit: contain; }
+.player {
+  display: grid;
+  grid-template-columns: 26px minmax(0, 1fr) 46px 54px;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 6px;
+  border-radius: 2px;
+  font-size: 12.5px;
+}
+.player:nth-child(odd) { background: #14181e; }
+.player img { width: 26px; height: 26px; object-fit: cover; border-radius: 2px; background: #10141a; }
+.player__nick { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.player__nick small { display: block; color: var(--text-3); font-size: 10.5px; }
+.player__cc { font-family: var(--mono); font-size: 10.5px; color: var(--text-3); text-transform: uppercase; }
+.player__rating { text-align: right; font-family: var(--mono); font-size: 12.5px; }
+.player__rating.hi { color: var(--win); }
+.player__rating.lo { color: #d97757; }
+
+.stream {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line-soft);
+  font-size: 12.5px;
+  color: var(--text-2);
+}
+.stream a { color: var(--accent); }
+
+.detail__score--small { font-size: 15px; color: var(--text-2); }
+.hint { margin: 6px 0 0; font-size: 12px; color: var(--text-3); line-height: 1.5; }
+
+/* ---------- sidebar ---------- */
+
+.rank, .tours { list-style: none; margin: 0; padding: 0; }
+.rank li {
+  display: grid;
+  grid-template-columns: 20px 26px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 9px;
+  padding: 7px 14px;
+  border-bottom: 1px solid var(--line-soft);
+  font-size: 12.5px;
+}
+.rank li:last-child { border-bottom: 0; }
+.rank__pos { font-family: var(--mono); color: var(--text-3); font-size: 11px; }
+.rank img { width: 26px; height: 26px; border-radius: 2px; object-fit: cover; background: #10141a; }
+.rank__nick { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.rank__nick small { display: block; color: var(--text-3); font-size: 10.5px; }
+.rank__val { font-family: var(--mono); color: var(--win); }
+
+.player-row {
+  display: grid;
+  grid-template-columns: 34px 30px 1fr 1fr 74px;
+  align-items: center;
+  gap: 12px;
+  padding: 9px 16px;
+  border-bottom: 1px solid var(--line-soft);
+}
+.player-row__photo { width: 30px; height: 30px; border-radius: 2px; object-fit: cover; background: #10141a; }
+.player-row__name { display: flex; flex-direction: column; min-width: 0; }
+.player-row__name b { font-size: 13px; font-weight: 600; }
+.player-row__name span {
+  color: var(--text-3);
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.player-row__team { color: var(--text-2); font-size: 12px; }
+.player-row__rating { font-family: var(--mono); font-size: 14px; text-align: right; color: var(--text); }
+
+.is-clickable { cursor: pointer; }
+.tag--link {
+  background: none;
+  border: 1px solid var(--line);
+  color: var(--accent);
+  cursor: pointer;
+  font: inherit;
+}
+.tag--link:hover { border-color: var(--accent); }
+
+.subhead {
+  margin: 14px 0 8px;
+  font-size: 11px;
+  letter-spacing: .1em;
+  text-transform: uppercase;
+  color: var(--text-3);
+}
+.tags-row { display: flex; flex-wrap: wrap; gap: 6px; }
+
+.player-card {
+  display: flex;
+  gap: 14px;
+  padding: 4px 0 12px;
+}
+.player-card__photo {
+  width: 64px;
+  height: 64px;
+  border-radius: 3px;
+  object-fit: cover;
+  background: #10141a;
+  flex: none;
+}
+.player-card__photo--empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-3);
+}
+.player-card__info { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.player-card__info b { font-size: 16px; }
+.player-card__name { color: var(--text-2); font-size: 12.5px; }
+.player-card__meta { display: flex; flex-wrap: wrap; gap: 10px; color: var(--text-3); font-size: 12px; }
+.player-card__teams { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+
+.tours li {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--line-soft);
+  font-size: 12.5px;
+}
+.tours li:last-child { border-bottom: 0; }
+.tours__name { min-width: 0; }
+.tours__name span { display: block; color: var(--text-3); font-size: 11px; margin-top: 2px; }
+.tours__prize { font-family: var(--mono); color: #f0b429; white-space: nowrap; }
+
+/* ---------- footer ---------- */
+
+.footer {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  max-width: 1280px;
+  margin: 0 auto 28px;
+  padding: 14px 16px 0;
+  border-top: 1px solid var(--line-soft);
+  color: var(--text-3);
+  font-size: 11.5px;
+}
+
+@media (max-width: 1000px) {
+  .layout { grid-template-columns: minmax(0, 1fr); }
+  .topbar__inner { gap: 12px; }
+  .tabs { overflow-x: auto; }
+  .search input { width: 110px; }
+}
+
+@media (max-width: 640px) {
+  .topbar__inner { flex-wrap: wrap; }
+  .tabs { order: 3; flex: 0 0 100%; overflow-x: auto; scrollbar-width: none; }
+  .tab { padding: 12px 10px 11px; }
+  .topbar__tools { flex: 1; }
+  .search input { width: 100%; }
+  .search { flex: 1; }
+  .match { grid-template-columns: 66px minmax(0, 1fr) 64px; row-gap: 6px; }
+  .match__event { grid-column: 2 / -1; }
+  .roster { grid-template-columns: minmax(0, 1fr); }
+  .brand__text i { display: none; }
+  .player-row { grid-template-columns: 26px 28px minmax(0, 1fr) 60px; }
+  .player-row__team { display: none; }
+}
+""",
+    "assets/app.js": r"""
+/* FRAGWIRE — CS2 match tracker frontend */
+(() => {
+  "use strict";
+
+  const REFRESH_MS = 20000;
+
+  const state = {
+    tab: "live",
+    query: "",
+    feed: null,
+    prev: new Map(),
+    openId: null,
+    openKind: null,
+    detail: null,
+    player: null,
+    tournament: null,
+    loading: true,
+    error: null,
+  };
+
+  const $ = (sel) => document.querySelector(sel);
+  const el = {
+    list: $("#list"),
+    empty: $("#empty"),
+    status: $("#status"),
+    updated: $("#updated"),
+    source: $("#source"),
+    liveDot: $("#live-dot"),
+    ticker: $("#ticker"),
+    tickerTrack: $("#ticker-track"),
+    panelTitle: $("#panel-title"),
+    panelMeta: $("#panel-meta"),
+    detail: $("#detail"),
+    detailBody: $("#detail-body"),
+    detailTitle: $("#detail-title"),
+    detailClose: $("#detail-close"),
+    rank: $("#rank"),
+    tours: $("#tours"),
+    search: $("#search"),
+    refresh: $("#refresh"),
+    tabs: $("#tabs"),
+    counts: {
+      live: $("#count-live"),
+      upcoming: $("#count-upcoming"),
+      results: $("#count-results"),
+    },
+  };
+
+  /* ---------------- formatting ---------------- */
+
+  const MONTHS = ["янв", "фев", "мар", "апр", "мая", "июн", "июл", "авг", "сен", "окт", "ноя", "дек"];
+
+  function dayLabel(dateStr) {
+    if (!dateStr) return "";
+    const now = new Date();
+    const today = [now.getFullYear(), String(now.getMonth() + 1).padStart(2, "0"), String(now.getDate()).padStart(2, "0")].join("-");
+    const tomorrow = new Date(now.getTime() + 86400000);
+    const tStr = [tomorrow.getFullYear(), String(tomorrow.getMonth() + 1).padStart(2, "0"), String(tomorrow.getDate()).padStart(2, "0")].join("-");
+    if (dateStr === today) return "сегодня";
+    if (dateStr === tStr) return "завтра";
+    const [, m, d] = dateStr.split("-");
+    return `${+d} ${MONTHS[+m - 1]}`;
+  }
+
+  function countdown(ts) {
+    if (!ts) return null;
+    const diff = ts - Math.floor(Date.now() / 1000);
+    if (diff <= 0) return null;
+    const mins = Math.floor(diff / 60);
+    const hrs = Math.floor(mins / 60);
+    const days = Math.floor(hrs / 24);
+    if (days > 1) return `${days} дн`;
+    if (hrs > 0) return `${hrs} ч ${mins % 60} мин`;
+    if (mins > 0) return `${mins} мин`;
+    return "меньше минуты";
+  }
+
+  function prize(value) {
+    if (!value) return "—";
+    return "$" + String(value).replace(/\B(?=(\d{3})+(?!\d))/g, " ");
+  }
+
+  function ratingClass(rating) {
+    if (rating >= 1.2) return "hi";
+    if (rating && rating < 0.9) return "lo";
+    return "";
+  }
+
+  function img(path, alt, cls) {
+    if (!path) return `<span class="team__logo ${cls || ""} team__logo--empty">?</span>`;
+    const src = path.startsWith("/") ? path : "/img/" + encodeURIComponent(path);
+    return `<img class="team__logo ${cls || ""}" src="${src}" alt="${escapeHtml(alt || "")}" loading="lazy">`;
+  }
+
+  function logoSrc(team) {
+    if (!team) return null;
+    return team.logoUrl || team.logo || null;
+  }
+
+  function escapeHtml(value) {
+    return String(value == null ? "" : value).replace(/[&<>"']/g, (c) => ({
+      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+    }[c]));
+  }
+
+  function form(wins, losses) {
+    if (!wins && !losses) return "";
+    const total = wins + losses;
+    const recent = [];
+    for (let i = 0; i < 5; i++) recent.push(i < Math.round((wins / Math.max(total, 1)) * 5) ? "w" : "l");
+    return `<span class="team__form">${recent.map((c) => `<i class="${c}"></i>`).join("")}</span>`;
+  }
+
+  /* ---------------- match rows ---------------- */
+
+  function matchRow(m) {
+    const t1 = m.team1 || {};
+    const t2 = m.team2 || {};
+    const finished = m.status === "finished";
+    const live = m.status === "live";
+    const w1 = m.winner === 1;
+    const w2 = m.winner === 2;
+
+    let timeBlock;
+    if (live) {
+      timeBlock = `<div class="match__time"><span class="live-tag">LIVE</span><span>${escapeHtml(m.time || "идёт матч")}</span></div>`;
+    } else if (finished) {
+      timeBlock = `<div class="match__time"><b>${escapeHtml(m.time || "")}</b><span>${escapeHtml(dayLabel(m.date))}</span></div>`;
+    } else if (m.ts) {
+      const cd = countdown(m.ts);
+      timeBlock = `<div class="match__time"><b>${escapeHtml(m.time || "")}</b><span>${escapeHtml(dayLabel(m.date) || "скоро")}</span>${cd ? `<span>${escapeHtml(cd)}</span>` : ""}</div>`;
+    } else {
+      const st = m.stage || {};
+      const window_ = st.since && st.till ? `${dayLabel(st.since)} — ${dayLabel(st.till)}` : "";
+      timeBlock = `<div class="match__time"><b>—:—</b><span>${escapeHtml(window_ || "дата уточняется")}</span></div>`;
+    }
+
+    const score = finished || live
+      ? `<div class="match__score">
+           <span class="${w1 ? "is-win" : ""}">${m.score1 ?? "–"}</span>
+           <span class="dash">:</span>
+           <span class="${w2 ? "is-win" : ""}">${m.score2 ?? "–"}</span>
+         </div>`
+      : `<div class="match__score match__score--muted">${escapeHtml(m.format || "")}</div>`;
+
+    const tags = [
+      live ? `<span class="tag tag--live">LIVE</span>` : "",
+      m.stage && m.stage.tier === 1 ? `<span class="tag tag--major">MAJOR</span>` : "",
+      m.replay ? `<span class="tag tag--replay">REPLAY</span>` : "",
+    ].filter(Boolean).join("");
+
+    return `<article class="match" data-id="${m.id}" role="listitem" tabindex="0">
+      ${timeBlock}
+      <div class="teams">
+        <div class="team ${w1 ? "is-winner" : finished ? "is-loser" : ""}">
+          ${img(logoSrc(t1), t1.name)}
+          <span class="team__name">${escapeHtml(t1.name || "TBD")}</span>
+          ${form(t1.wins, t1.losses)}
+        </div>
+        <div class="team ${w2 ? "is-winner" : finished ? "is-loser" : ""}">
+          ${img(logoSrc(t2), t2.name)}
+          <span class="team__name">${escapeHtml(t2.name || "TBD")}</span>
+          ${form(t2.wins, t2.losses)}
+        </div>
+      </div>
+      <div class="match__event">
+        <span class="match__tournament" title="${escapeHtml((m.stage && (m.stage.mediumTitle || m.stage.title)) || "")}">${escapeHtml((m.stage && (m.stage.mediumTitle || m.stage.title)) || "—")}</span>
+        <span class="match__tags">${tags}${m.bracket ? `<span class="tag">${escapeHtml(m.bracket)}</span>` : ""}</span>
+      </div>
+      ${score}
+    </article>`;
+  }
+
+  function playerRow(p, i) {
+    return `<article class="player-row ${p.id ? "is-clickable" : ""}" ${p.id ? `data-player="${escapeHtml(String(p.id))}" role="button" tabindex="0"` : ""} role="listitem">
+      <span class="rank__pos">${i + 1}</span>
+      ${p.photo ? `<img class="player-row__photo" src="/img/${encodeURIComponent(p.photo)}" alt="" loading="lazy">` : `<span class="team__logo team__logo--empty">?</span>`}
+      <div class="player-row__name">
+        <b>${escapeHtml(p.nick || "?")}</b>
+        <span>${escapeHtml(p.name || "")}</span>
+      </div>
+      <div class="player-row__team">${escapeHtml(p.team || "")}</div>
+      <div class="player-row__rating player__rating ${ratingClass(p.rating)}">${(p.rating || 0).toFixed(2)}</div>
+    </article>`;
+  }
+
+  /* ---------------- rendering ---------------- */
+
+  const TITLES = {
+    live: ["Матчи в эфире", "счёт обновляется автоматически"],
+    upcoming: ["Расписание", "ближайшие матчи по CS2"],
+    results: ["Результаты", "последние завершённые матчи"],
+    players: ["Рейтинг игроков", "по данным последних матчей"],
+  };
+
+  function currentList() {
+    const feed = state.feed;
+    if (!feed) return [];
+    let list = feed[state.tab] || [];
+    const q = state.query.trim().toLowerCase();
+    if (state.tab === "players") {
+      const players = (feed.topPlayers || []).filter(Boolean);
+      if (!q) return players;
+      return players.filter((p) => `${p.nick} ${p.name || ""}`.toLowerCase().includes(q));
+    }
+    if (!q) return list;
+    return list.filter((m) => {
+      const hay = [
+        m.team1 && m.team1.name, m.team1 && m.team1.short,
+        m.team2 && m.team2.name, m.team2 && m.team2.short,
+        m.stage && m.stage.title, m.stage && m.stage.mediumTitle,
+      ].filter(Boolean).join(" ").toLowerCase();
+      return hay.includes(q);
+    });
+  }
+
+  function renderList() {
+    const list = currentList();
+    const feed = state.feed;
+
+    if (state.loading) {
+      el.list.innerHTML = Array.from({ length: 6 }, () => `<div class="skeleton"></div>`).join("");
+      el.empty.hidden = true;
+      return;
+    }
+
+    if (!list.length) {
+      el.list.innerHTML = "";
+      el.empty.hidden = false;
+      if (state.query) {
+        el.empty.innerHTML = `<b>Ничего не найдено</b>По запросу «${escapeHtml(state.query)}» матчей нет. Попробуйте другую команду или турнир.`;
+      } else if (state.tab === "live") {
+        el.empty.innerHTML = `<b>Сейчас нет матчей CS2 в эфире</b>Ближайшие игры — во вкладке «Расписание». Табло обновится автоматически, как только начнётся следующая карта.`;
+      } else if (state.tab === "players") {
+        el.empty.innerHTML = `<b>Рейтинг недоступен</b>Мы посчитаем рейтинг игроков, как только появятся завершённые матчи.`;
+      } else {
+        el.empty.innerHTML = `<b>Матчей нет</b>Источник пока не отдал данные по этой вкладке.`;
+      }
+      return;
+    }
+
+    el.empty.hidden = true;
+    el.list.innerHTML = state.tab === "players"
+      ? list.map(playerRow).join("")
+      : list.map(matchRow).join("");
+    el.list.querySelectorAll(".player-row[data-player]").forEach((node) => {
+      node.addEventListener("click", () => openPlayer(node.dataset.player));
+      node.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          openPlayer(node.dataset.player);
+        }
+      });
+    });
+    el.list.querySelectorAll(".match").forEach((node) => {
+      node.addEventListener("click", () => openMatch(node.dataset.id));
+      node.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          openMatch(node.dataset.id);
+        }
+      });
+      if (node.dataset.id === state.openId) node.classList.add("is-open");
+    });
+
+    el.panelMeta.textContent = feed && feed.warning ? "часть данных не получена" : TITLES[state.tab][1];
+  }
+
+  function renderTicker() {
+    const feed = state.feed;
+    const live = (feed && feed.live) || [];
+    el.ticker.hidden = live.length === 0;
+    if (!live.length) return;
+    el.tickerTrack.innerHTML = live.map((m) => `
+      <div class="ticker__item" data-id="${m.id}">
+        <b>${escapeHtml((m.team1 && m.team1.short) || "TBD")}</b>
+        <span class="ticker__score">${m.score1 ?? "–"} : ${m.score2 ?? "–"}</span>
+        <b>${escapeHtml((m.team2 && m.team2.short) || "TBD")}</b>
+        <span class="ticker__stage">${escapeHtml((m.stage && m.stage.mediumTitle) || "")}</span>
+      </div>`).join("");
+    el.tickerTrack.querySelectorAll(".ticker__item").forEach((n) => {
+      n.addEventListener("click", () => openMatch(n.dataset.id));
+    });
+  }
+
+  function renderRank() {
+    const players = (state.feed && state.feed.topPlayers) || [];
+    if (!players.length) {
+      el.rank.innerHTML = `<li style="color:var(--text-3)">Рейтинги появятся после обновления данных</li>`;
+      return;
+    }
+    el.rank.innerHTML = players.map((p, i) => `
+      <li ${p.id ? `data-player="${escapeHtml(String(p.id))}"` : ""}>
+        <span class="rank__pos">${i + 1}</span>
+        ${p.photo ? `<img src="/img/${encodeURIComponent(p.photo)}" alt="" loading="lazy">` : `<span class="rank__pos">—</span>`}
+        <span class="rank__nick">${escapeHtml(p.nick || "?")}<small>${escapeHtml(p.team || "")}</small></span>
+        <span class="rank__val">${(p.rating || 0).toFixed(2)}</span>
+      </li>`).join("");
+    el.rank.querySelectorAll("li[data-id]").forEach((li) => {
+      li.style.cursor = "pointer";
+      li.addEventListener("click", () => openMatch(li.dataset.id));
+    });
+    el.rank.querySelectorAll("li[data-player]").forEach((li) => {
+      li.style.cursor = "pointer";
+      li.addEventListener("click", () => openPlayer(li.dataset.player));
+    });
+  }
+
+  function renderTours() {
+    const tours = (state.feed && state.feed.tournaments) || [];
+    if (!tours.length) {
+      el.tours.innerHTML = `<li><span class="tours__name" style="color:var(--text-3)">Список турниров пуст</span></li>`;
+      return;
+    }
+    el.tours.innerHTML = tours.map((t) => `
+      <li ${t.id ? `data-tour="${escapeHtml(String(t.id))}"` : ""}>
+        <span class="tours__name">${escapeHtml(t.mediumTitle || t.title)}
+          <span>${escapeHtml([t.location, t.since && t.till ? `${dayLabel(t.since)} — ${dayLabel(t.till)}` : t.location].filter(Boolean).join(" · "))}</span>
+        </span>
+        <span class="tours__prize">${prize(t.prizePool)}</span>
+      </li>`).join("");
+    el.tours.querySelectorAll("li[data-tour]").forEach((li) => {
+      li.style.cursor = "pointer";
+      li.addEventListener("click", () => openTournament(li.dataset.tour));
+    });
+  }
+
+  function renderCounts() {
+    const feed = state.feed;
+    if (!feed) return;
+    el.counts.live.textContent = feed.live.length;
+    el.counts.upcoming.textContent = feed.upcoming.length;
+    el.counts.results.textContent = feed.results.length;
+    el.liveDot.hidden = feed.live.length === 0;
+  }
+
+  function renderStatus() {
+    if (state.error) {
+      el.status.textContent = state.error;
+      el.status.classList.add("is-error");
+      return;
+    }
+    el.status.classList.remove("is-error");
+    const feed = state.feed;
+    if (!feed) return;
+    const live = feed.live.length;
+    el.status.textContent = live
+      ? `Загружено матчей: ${feed.upcoming.length} в расписании, ${feed.results.length} завершено, ${live} в эфире`
+      : `Загружено ${feed.upcoming.length} матчей расписания и ${feed.results.length} результатов`;
+    const t = new Date(feed.generatedAt * 1000);
+    el.updated.textContent = "обновлено в " + t.toLocaleTimeString("ru-RU");
+  }
+
+  function render() {
+    const [title] = TITLES[state.tab];
+    el.panelTitle.textContent = title;
+    renderList();
+    renderTicker();
+    renderRank();
+    renderTours();
+    renderCounts();
+    renderStatus();
+    if (state.openId) markOpen();
+  }
+
+  function markOpen() {
+    if (state.openKind !== "match") {
+      el.list.querySelectorAll(".match").forEach((n) => n.classList.remove("is-open"));
+      return;
+    }
+    el.list.querySelectorAll(".match").forEach((n) => n.classList.toggle("is-open", n.dataset.id === state.openId));
+  }
+
+  /* ---------------- detail ---------------- */
+
+  async function openMatch(id) {
+    if (!id) return;
+    if (state.openId === id) {
+      closeDetail();
+      return;
+    }
+    state.openKind = "match";
+    state.openId = id;
+    state.detail = null;
+    state.player = null;
+    state.tournament = null;
+    markOpen();
+    el.detail.hidden = false;
+    el.detail.scrollIntoView({ behavior: "smooth", block: "nearest" });
+
+    if (String(id).startsWith("lp:")) {
+      renderScheduledDetail(id);
+      return;
+    }
+
+    el.detailBody.innerHTML = `<div class="skeleton"></div><div class="skeleton"></div>`;
+
+    try {
+      const res = await fetch("/api/match/" + encodeURIComponent(id));
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      state.detail = await res.json();
+      renderDetail();
+    } catch (err) {
+      el.detailBody.innerHTML = `<div class="empty"><b>Статистика недоступна</b>Не удалось получить данные матча: ${escapeHtml(err.message)}</div>`;
+    }
+  }
+
+  function renderScheduledDetail(id) {
+    const m = ((state.feed && state.feed.upcoming) || []).find((x) => String(x.id) === String(id));
+    if (!m) {
+      el.detailBody.innerHTML = `<div class="empty"><b>Матч не найден</b>Расписание обновилось, попробуйте выбрать матч заново.</div>`;
+      return;
+    }
+    const t1 = m.team1 || {};
+    const t2 = m.team2 || {};
+    const when = [dayLabel(m.date), m.time].filter(Boolean).join(", ");
+    el.detailTitle.textContent = `${t1.name || "TBD"} — ${t2.name || "TBD"}`;
+    el.detailBody.innerHTML = `
+      <div class="detail__head">
+        <span class="detail__score detail__score--small">${escapeHtml(when || "дата уточняется")}</span>
+        <span class="match__tags">
+          ${m.format ? `<span class="tag">${escapeHtml(m.format)}</span>` : ""}
+          ${m.bracket ? `<span class="tag">${escapeHtml(m.bracket)}</span>` : ""}
+          <span class="tag">запланирован</span>
+        </span>
+      </div>
+      <div class="roster">
+        <div class="roster__team">
+          <div class="roster__title">${img(logoSrc(t1), t1.name)}<span>${escapeHtml(t1.name || "TBD")}</span></div>
+          <p class="hint">Состав и статистика появятся после начала матча.</p>
+        </div>
+        <div class="roster__team">
+          <div class="roster__title">${img(logoSrc(t2), t2.name)}<span>${escapeHtml(t2.name || "TBD")}</span></div>
+          <p class="hint">Турнир: ${escapeHtml((m.stage && (m.stage.title || m.stage.mediumTitle)) || "—")}</p>
+        </div>
+      </div>`;
+  }
+
+  function closeDetail() {
+    state.openId = null;
+    state.openKind = null;
+    state.detail = null;
+    state.player = null;
+    state.tournament = null;
+    el.detail.hidden = true;
+    el.detailBody.innerHTML = "";
+    markOpen();
+  }
+
+  function roster(players, team) {
+    if (!players || !players.length) return "";
+    return `<div class="roster__team">
+      <div class="roster__title">${img(logoSrc(team), team && team.name)}<span>${escapeHtml((team && team.name) || "Состав")}</span></div>
+      ${players.map((p) => `
+        <div class="player ${p.id ? "is-clickable" : ""}" ${p.id ? `data-player="${escapeHtml(String(p.id))}" role="button" tabindex="0"` : ""}>
+          ${p.photo ? `<img src="/img/${encodeURIComponent(p.photo)}" alt="" loading="lazy">` : `<span class="rank__pos">—</span>`}
+          <span class="player__nick">${escapeHtml(p.nick || "TBD")}<small>${escapeHtml(p.name || "")}</small></span>
+          <span class="player__cc">${escapeHtml(p.country || "")}</span>
+          <span class="player__rating ${ratingClass(p.rating)}">${p.rating ? p.rating.toFixed(2) : "—"}</span>
+        </div>`).join("")}
+    </div>`;
+  }
+
+  function renderDetail() {
+    const d = state.detail;
+    if (!d) return;
+    const t1 = d.team1 || {};
+    const t2 = d.team2 || {};
+    const attrs = d.attrs || {};
+    const maps = (d.maps || []).map((m) => `<span class="map">${escapeHtml(m.name)}<b>${m.s1 ?? "–"}:${m.s2 ?? "–"}</b></span>`).join("");
+    const stream = d.stream
+      ? `<div class="stream">Трансляция: <a href="https://twitch.tv/${encodeURIComponent((d.stream.name || "").toLowerCase())}" target="_blank" rel="noopener">${escapeHtml(d.stream.name || "")}</a> · ${escapeHtml(d.stream.platform || "")}</div>`
+      : "";
+    const stage = d.stage || {};
+    const tourBtn = stage.id
+      ? `<button class="tag tag--link" data-tour="${escapeHtml(String(stage.id))}">${escapeHtml(stage.mediumTitle || stage.title || "Турнир")}</button>`
+      : "";
+
+    el.detailTitle.textContent = `${(t1.name || "TBD")} — ${(t2.name || "TBD")}`;
+    el.detailBody.innerHTML = `
+      <div class="detail__head">
+        <span class="detail__score">${d.score1 ?? "–"} : ${d.score2 ?? "–"}</span>
+        <span class="match__tags">${attrs.isFinished ? `<span class="tag">завершён</span>` : `<span class="tag tag--live">LIVE</span>`}${attrs.format ? `<span class="tag">${escapeHtml(String(attrs.format).replace("bestOf", "BO"))}</span>` : ""}${tourBtn}</span>
+        <span class="detail__maps">${maps}</span>
+      </div>
+      <div class="roster">
+        ${roster(d.players1, t1)}
+        ${roster(d.players2, t2)}
+      </div>
+      ${stream}`;
+
+    el.detailBody.querySelectorAll(".player[data-player]").forEach((node) => {
+      node.addEventListener("click", () => openPlayer(node.dataset.player));
+      node.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          openPlayer(node.dataset.player);
+        }
+      });
+    });
+    el.detailBody.querySelectorAll("[data-tour]").forEach((node) => {
+      node.addEventListener("click", () => openTournament(node.dataset.tour));
+    });
+  }
+
+  /* ---------------- player & tournament panels ---------------- */
+
+  async function openPlayer(playerId) {
+    if (!playerId) return;
+    state.openKind = "player";
+    state.openId = "player:" + playerId;
+    state.player = null;
+    markOpen();
+    el.detail.hidden = false;
+    el.detailTitle.textContent = "Игрок";
+    el.detailBody.innerHTML = `<div class="skeleton"></div><div class="skeleton"></div>`;
+    el.detail.scrollIntoView({ behavior: "smooth", block: "nearest" });
+
+    try {
+      const res = await fetch("/api/player/" + encodeURIComponent(playerId));
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      state.player = await res.json();
+      renderPlayer();
+    } catch (err) {
+      el.detailBody.innerHTML = `<div class="empty"><b>Профиль недоступен</b>Не удалось получить данные игрока: ${escapeHtml(err.message)}</div>`;
+    }
+  }
+
+  function renderPlayer() {
+    const p = state.player;
+    if (!p) return;
+    el.detailTitle.textContent = p.nick || "Игрок";
+    const teams = (p.teams || []).map((t) => `<span class="tag">${escapeHtml(t.name || "")}</span>`).join("");
+    const matches = (p.matches || []).map(matchRow).join("");
+    el.detailBody.innerHTML = `
+      <div class="player-card">
+        ${p.photo ? `<img class="player-card__photo" src="/img/${encodeURIComponent(p.photo)}" alt="" loading="lazy">` : `<span class="player-card__photo player-card__photo--empty">?</span>`}
+        <div class="player-card__info">
+          <b>${escapeHtml(p.nick || "")}</b>
+          <span class="player-card__name">${escapeHtml(p.name || "")}</span>
+          <div class="player-card__meta">
+            ${p.country ? `<span>${escapeHtml(p.country)}</span>` : ""}
+            ${p.age ? `<span>${escapeHtml(String(p.age))} лет</span>` : ""}
+            <span>W ${p.wins} / L ${p.losses}${p.draws ? ` / D ${p.draws}` : ""}</span>
+            ${p.prize ? `<span>${prize(p.prize)}</span>` : ""}
+          </div>
+          ${teams ? `<div class="player-card__teams">${teams}</div>` : ""}
+        </div>
+      </div>
+      ${matches ? `<div class="subhead">Последние матчи</div><div class="list">${matches}</div>` : ""}`;
+
+    el.detailBody.querySelectorAll(".match").forEach((node) => {
+      node.addEventListener("click", () => openMatch(node.dataset.id));
+      node.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          openMatch(node.dataset.id);
+        }
+      });
+    });
+  }
+
+  async function openTournament(stageId) {
+    if (!stageId) return;
+    state.openKind = "tournament";
+    state.openId = "tournament:" + stageId;
+    state.tournament = null;
+    markOpen();
+    el.detail.hidden = false;
+    el.detailTitle.textContent = "Турнир";
+    el.detailBody.innerHTML = `<div class="skeleton"></div><div class="skeleton"></div>`;
+    el.detail.scrollIntoView({ behavior: "smooth", block: "nearest" });
+
+    try {
+      const res = await fetch("/api/tournament/" + encodeURIComponent(stageId));
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      state.tournament = await res.json();
+      renderTournament();
+    } catch (err) {
+      el.detailBody.innerHTML = `<div class="empty"><b>Турнир недоступен</b>Не удалось получить данные турнира: ${escapeHtml(err.message)}</div>`;
+    }
+  }
+
+  function renderTournament() {
+    const t = state.tournament;
+    if (!t) return;
+    const info = t.info || {};
+    el.detailTitle.textContent = info.title || info.mediumTitle || "Турнир";
+    const brackets = (t.brackets || []).map((b) => `<span class="tag">${escapeHtml(b)}</span>`).join("");
+    const teams = (t.teams || []).map((tm) => `<span class="tag">${escapeHtml(tm.name || "")}</span>`).join("");
+    const matches = (t.matches || []).map(matchRow).join("");
+    el.detailBody.innerHTML = `
+      <div class="detail__head">
+        <span class="detail__score detail__score--small">${escapeHtml((info.since || "") + " — " + (info.till || ""))}</span>
+        <span class="match__tags">
+          ${info.tier === 1 ? `<span class="tag tag--major">MAJOR</span>` : ""}
+          ${info.prizePool ? `<span class="tag">${prize(info.prizePool)}</span>` : ""}
+          ${info.location ? `<span class="tag">${escapeHtml(info.location)}</span>` : ""}
+        </span>
+      </div>
+      ${brackets ? `<div class="subhead">Стадии</div><div class="tags-row">${brackets}</div>` : ""}
+      ${teams ? `<div class="subhead">Участники</div><div class="tags-row">${teams}</div>` : ""}
+      <div class="subhead">Матчи</div>
+      <div class="list">${matches || `<div class="empty"><b>Матчей нет</b>В этом турнире пока нет матчей.</div>`}</div>`;
+
+    el.detailBody.querySelectorAll(".match").forEach((node) => {
+      node.addEventListener("click", () => openMatch(node.dataset.id));
+      node.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          openMatch(node.dataset.id);
+        }
+      });
+    });
+  }
+
+  /* ---------------- data ---------------- */
+
+  function markChanges(list) {
+    const seen = new Map();
+    (list || []).forEach((m) => seen.set(m.id, `${m.score1}:${m.score2}:${m.status}`));
+    state.prev = seen;
+  }
+
+  function flashChanges() {
+    const feed = state.feed;
+    if (!feed) return;
+    [...feed.live, ...feed.results].forEach((m) => {
+      const key = `${m.score1}:${m.score2}:${m.status}`;
+      const old = state.prev.get(m.id);
+      if (old && old !== key) {
+        const node = el.list.querySelector(`.match[data-id="${m.id}"]`);
+        if (node) node.classList.add("is-flash");
+      }
+    });
+  }
+
+  async function loadFeed(manual) {
+    if (manual) el.refresh.classList.add("is-spinning");
+    try {
+      const res = await fetch("/api/feed", { cache: "no-store" });
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      const feed = await res.json();
+      const before = JSON.stringify(state.feed && state.feed.live);
+      state.feed = feed;
+      state.error = feed.error || null;
+      state.loading = false;
+      markChanges(feed.live);
+      markChanges(feed.results);
+      render();
+      flashChanges();
+      if (state.openId && JSON.stringify(state.feed.live.map((m) => m.id)) !== before) {
+        // keep an open live match in sync
+        const still = feed.live.some((m) => m.id === state.openId);
+        if (still) openMatchRefresh();
+      }
+      if (manual) openDetailRefresh();
+    } catch (err) {
+      state.loading = false;
+      state.error = "Нет связи с сервером данных: " + err.message;
+      render();
+    } finally {
+      el.refresh.classList.remove("is-spinning");
+    }
+  }
+
+  async function openDetailRefresh() {
+    if (!state.openId || state.openKind !== "match") return;
+    try {
+      const res = await fetch("/api/match/" + encodeURIComponent(state.openId));
+      if (!res.ok) return;
+      state.detail = await res.json();
+      renderDetail();
+    } catch (_) { /* keep previous render */ }
+  }
+
+  /* ---------------- events ---------------- */
+
+  el.tabs.addEventListener("click", (e) => {
+    const btn = e.target.closest(".tab");
+    if (!btn) return;
+    state.tab = btn.dataset.tab;
+    el.tabs.querySelectorAll(".tab").forEach((t) => t.classList.toggle("is-active", t === btn));
+    render();
+  });
+
+  el.search.addEventListener("input", () => {
+    state.query = el.search.value;
+    renderList();
+  });
+
+  el.refresh.addEventListener("click", () => loadFeed(true));
+  el.detailClose.addEventListener("click", closeDetail);
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") closeDetail();
+    if (e.key === "/" && document.activeElement !== el.search) {
+      e.preventDefault();
+      el.search.focus();
+    }
+  });
+
+  // live countdowns / clock
+  setInterval(() => {
+    if (state.tab !== "upcoming" || state.query) return;
+    el.list.querySelectorAll(".match").forEach((node) => {
+      const m = (state.feed.upcoming || []).find((x) => String(x.id) === node.dataset.id);
+      if (!m || !m.ts) return;
+      const cd = countdown(m.ts);
+      const slot = node.querySelector(".match__time span:last-child");
+      if (slot && cd && !slot.classList.contains("live-tag")) slot.textContent = cd;
+    });
+  }, 1000);
+
+  setInterval(() => loadFeed(false), REFRESH_MS);
+
+  render();
+  loadFeed(true);
+})();
+""",
+    "assets/favicon.svg": r"""
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <rect width="32" height="32" fill="#0d0f12"/>
+  <circle cx="16" cy="16" r="9" fill="none" stroke="#ff6a2b" stroke-width="1.6"/>
+  <path d="M16 3.5v6M16 22.5v6M3.5 16h6M22.5 16h6" stroke="#ff6a2b" stroke-width="1.6" stroke-linecap="round"/>
+  <circle cx="16" cy="16" r="2.2" fill="#ff6a2b"/>
+</svg>
+""",
+}
+
+
+
+# --------------------------------------------------------------------------
+# normalisation
+# --------------------------------------------------------------------------
+
+FORMAT_LABEL = {
+    "bestOf1": "BO1",
+    "bestOf3": "BO3",
+    "bestOf5": "BO5",
+}
+
+
+def _rel(item, name):
+    """Read a relationship reference. Accepts a resource or its relationships map."""
+    if not item:
+        return None
+    rels = item.get("relationships") if isinstance(item.get("relationships"), dict) else item
+    ref = rels.get(name) or {}
+    return ref.get("data")
+
+
+def _rel_list(item, name):
+    """Read a to-many relationship reference."""
+    if not item:
+        return []
+    rels = item.get("relationships") if isinstance(item.get("relationships"), dict) else item
+    ref = rels.get(name) or {}
+    data = ref.get("data") if isinstance(ref, dict) else ref
+    if isinstance(data, list):
+        return data
+    return [data] if data else []
+
+
+def _index(included):
+    return {(i.get("type"), i.get("id")): i for i in (included or [])}
+
+
+def _team(index, ref):
+    if not ref:
+        return None
+    t = index.get(("team", ref.get("id")))
+    if not t:
+        return None
+    a = t.get("attributes") or {}
+    return {
+        "id": t.get("id"),
+        "name": a.get("title") or a.get("shortTitle"),
+        "short": a.get("shortTitle") or a.get("abbr") or a.get("title"),
+        "abbr": a.get("abbr"),
+        "logo": a.get("logo"),
+        "wins": a.get("wins") or 0,
+        "losses": a.get("losses") or 0,
+    }
+
+
+def _participant(index, rel, key):
+    ref = _rel(rel, key)
+    if not ref:
+        return None
+    p = index.get(("match_participant", ref.get("id")))
+    if not p:
+        return None
+    attrs = p.get("attributes") or {}
+    team = _team(index, _rel(p, "team"))
+    return {
+        "id": p.get("id"),
+        "score": attrs.get("matchScore"),
+        "isTbd": bool(attrs.get("isTbd")),
+        "isTba": bool(attrs.get("isTba")),
+        "team": team,
+    }
+
+
+def _stage(index, rel):
+    ref = _rel(rel, "stage")
+    if not ref:
+        return None
+    s = index.get(("stage", ref.get("id")))
+    if not s:
+        return None
+    a = s.get("attributes") or {}
+
+    def date(v):
+        if not v:
+            return None
+        return "%04d-%02d-%02d" % (v.get("year") or 0, v.get("month") or 0, v.get("day") or 0)
+
+    return {
+        "id": s.get("id"),
+        "title": a.get("title"),
+        "mediumTitle": a.get("mediumTitle") or a.get("shortTitle"),
+        "tier": a.get("tier"),
+        "prizePool": a.get("prizePool") or 0,
+        "location": a.get("location"),
+        "since": date(a.get("since")),
+        "till": date(a.get("till")),
+        "cover": a.get("coverImage"),
+    }
+
+
+def _bracket(index, rel):
+    ref = _rel(rel, "bracket")
+    if not ref:
+        return None
+    b = index.get(("stage_bracket", ref.get("id")))
+    if not b:
+        return None
+    return (b.get("attributes") or {}).get("name")
+
+
+def _to_ts(date_str, time_str):
+    if not date_str or not time_str:
+        return None
+    try:
+        import datetime as _dt
+
+        return int(_dt.datetime.strptime(f"{date_str} {time_str}", "%Y-%m-%d %H:%M").timestamp())
+    except Exception:
+        return None
+
+
+def normalize_match(match, index, live_ids):
+    attrs = match.get("attributes") or {}
+    rel = match.get("relationships") or {}
+    mid = match.get("id")
+    finished = bool(attrs.get("isFinished"))
+    is_live = mid in live_ids
+
+    p1 = _participant(index, rel, "participant1")
+    p2 = _participant(index, rel, "participant2")
+
+    status = "finished" if finished else ("live" if is_live else "upcoming")
+
+    return {
+        "id": mid,
+        "status": status,
+        "date": attrs.get("date"),
+        "time": attrs.get("time"),
+        "ts": _to_ts(attrs.get("date"), attrs.get("time")),
+        "format": FORMAT_LABEL.get(attrs.get("format"), ""),
+        "important": bool(attrs.get("isImportant")),
+        "replay": bool(attrs.get("isReplay")),
+        "stage": _stage(index, rel),
+        "bracket": _bracket(index, rel),
+        "team1": (p1 or {}).get("team"),
+        "team2": (p2 or {}).get("team"),
+        "score1": (p1 or {}).get("score"),
+        "score2": (p2 or {}).get("score"),
+        "winner": None,
+    }
+
+
+def _finish_winner(m):
+    s1, s2 = m.get("score1"), m.get("score2")
+    if isinstance(s1, int) and isinstance(s2, int) and s1 != s2:
+        return 1 if s1 > s2 else 2
+    return None
+
+
+# --------------------------------------------------------------------------
+# Liquipedia schedule (real upcoming matches with dates)
+# --------------------------------------------------------------------------
+
+def _strip_tags(html: str) -> str:
+    text = re.sub(r"<[^>]+>", " ", html or "")
+    text = text.replace("&#95;", "_").replace("&nbsp;", " ").replace("&amp;", "&")
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _lp_opponent(block: str):
+    """Read one opponent slot; a slot may still be a placeholder (TBD)."""
+    link = re.search(
+        r'<a href="(/counterstrike/[^"#]+)" title="([^"]+)"[^>]*>\s*<img', block
+    )
+    named = re.search(r'<div class="team-name">([^<]+)</div>', block)
+    short = re.search(r'<div class="team-shortname">([^<]+)</div>', block)
+
+    if link:
+        name = link.group(2)
+    elif named:
+        name = _strip_tags(named.group(1))
+    else:
+        return None
+    if not name:
+        return None
+
+    logo = None
+    if link:
+        for src in re.findall(r'src="([^"]+\.(?:png|jpg|jpeg|webp|svg))"', block):
+            if "lightmode" in src:
+                logo = src
+                break
+        if logo is None:
+            found = re.search(r'src="([^"]+\.(?:png|jpg|jpeg|webp|svg))"', block)
+            logo = found.group(1) if found else None
+
+    return {
+        "id": link.group(1) if link else name.lower(),
+        "name": name,
+        "short": _strip_tags(short.group(1)) if short else name,
+        "logo": None,
+        "logoUrl": ("/lpimg/" + urllib.parse.quote(logo.lstrip("/"))) if logo else None,
+        "wins": 0,
+        "losses": 0,
+    }
+
+
+def parse_liquipedia_schedule(html: str):
+    now = int(time.time())
+    out = []
+    for card in html.split('<div class="match-ticker-card"')[1:]:
+        ts_match = re.search(r'data-match-timestamp="(\d+)"', card)
+        if not ts_match:
+            continue
+        ts = int(ts_match.group(1))
+        if ts < now - 600:
+            continue
+
+        parts = card.split('<div class="match-ticker-card&#95;&#95;opponent">')
+        if len(parts) < 3:
+            continue
+        team1 = _lp_opponent(parts[1])
+        team2 = _lp_opponent(parts[2])
+        if not team1 or not team2:
+            continue
+        if team1["name"] == "TBD" and team2["name"] == "TBD":
+            continue
+
+        head = re.search(r'match-ticker-card&#95;&#95;header">(.*?)</div></div>', card, re.S)
+        label = _strip_tags(head.group(1)) if head else ""
+        label = re.sub(r"\b\d{1,2}:\d{2}\b\s*(?:[A-Z]{2,5})?", "", label).strip()
+        fmt = ""
+        fmt_match = re.search(r"Bo(\d)", label, re.I)
+        if fmt_match:
+            fmt = "BO" + fmt_match.group(1)
+            label = re.sub(r"(?:^|\s*-?\s*)Bo\d", "", label, flags=re.I).strip(" -")
+
+        tournament = ""
+        tour = re.search(r'tournament[^"]*"[^>]*>\s*<a[^>]*>(.*?)</a>', card, re.S)
+        if tour:
+            tournament = _strip_tags(tour.group(1))
+
+        local = time.localtime(ts)
+        out.append(
+            {
+                "id": "lp:%d:%s" % (ts, re.sub(r"[^a-z0-9]+", "-", team1["name"].lower())),
+                "status": "upcoming",
+                "source": "liquipedia",
+                "date": time.strftime("%Y-%m-%d", local),
+                "time": time.strftime("%H:%M", local),
+                "ts": ts,
+                "format": fmt,
+                "important": False,
+                "replay": False,
+                "stage": {
+                    "id": None,
+                    "title": tournament or "CS2",
+                    "mediumTitle": tournament or "CS2",
+                    "tier": None,
+                    "prizePool": 0,
+                    "location": None,
+                    "since": None,
+                    "till": None,
+                },
+                "bracket": label,
+                "team1": team1,
+                "team2": team2,
+                "score1": None,
+                "score2": None,
+                "winner": None,
+            }
+        )
+
+    out.sort(key=lambda m: m["ts"])
+    return out
+
+
+def get_liquipedia_upcoming(limit=40):
+    cached = CACHE.get("lp:schedule")
+    cached_at = CACHE.get("lp:schedule:at") or 0
+    if cached is not None and time.time() - cached_at < LP_TTL:
+        return cached
+    try:
+        schedule = parse_liquipedia_schedule(fetch_liquipedia_html())
+        CACHE.set("lp:schedule", schedule[:limit], LP_TTL)
+        CACHE.set("lp:schedule:at", time.time(), LP_TTL)
+        return schedule[:limit]
+    except Exception:  # noqa: BLE001
+        return cached or []
+
+
+def build_feed():
+    """Fetch everything needed for the main page in one pass."""
+    live_raw = fetch_json("https://www.cybersport.ru/api/matches?filter[isLive]=1")
+    live_ids = {m.get("id") for m in (live_raw.get("data") or [])}
+
+    buckets = [
+        ("https://www.cybersport.ru/api/matches?filter[isFinished]=0&page[limit]=200", False),
+        ("https://www.cybersport.ru/api/matches?filter[isFinished]=1&page[limit]=200", True),
+    ]
+
+    matches = {}
+    for url, _ in buckets:
+        payload = fetch_json(url)
+        index = _index(payload.get("included"))
+        for m in payload.get("data") or []:
+            disc = _rel(m, "discipline") or {}
+            if disc.get("id") != CS2_DISCIPLINE:
+                continue
+            norm = normalize_match(m, index, live_ids)
+            if norm["id"] not in matches:
+                matches[norm["id"]] = norm
+
+    today = time.strftime("%Y-%m-%d")
+
+    def stage_alive(m):
+        st = m.get("stage") or {}
+        till = st.get("till")
+        since = st.get("since")
+        if since and since > today:
+            return True
+        if till and till >= today:
+            return True
+        return False
+
+    live = [m for m in matches.values() if m["status"] == "live"]
+    upcoming = [
+        m for m in matches.values()
+        if m["status"] == "upcoming" and (m["ts"] or stage_alive(m))
+    ]
+
+    # The primary source often has no exact kickoff time for future matches,
+    # so the schedule comes from Liquipedia and falls back to the main feed.
+    schedule = get_liquipedia_upcoming()
+    if schedule:
+        seen = {
+            ((m.get("team1") or {}).get("name"), (m.get("team2") or {}).get("name"))
+            for m in schedule
+        }
+        extra = [
+            m for m in upcoming
+            if m["ts"] and (m["team1"] or {}).get("name")
+            and (((m["team1"] or {}).get("name"), (m["team2"] or {}).get("name")) not in seen)
+        ]
+        upcoming = schedule + extra
+    else:
+        for m in upcoming:
+            m["dateKnown"] = bool(m["ts"])
+    results = [m for m in matches.values() if m["status"] == "finished"]
+
+    for m in matches.values():
+        m["winner"] = _finish_winner(m)
+
+    upcoming.sort(
+        key=lambda m: (
+            m["ts"] is None,
+            m["ts"] or 0,
+            (m.get("stage") or {}).get("till") or "9999-12-31",
+        )
+    )
+    results.sort(key=lambda m: (m["ts"] or 0), reverse=True)
+    live.sort(key=lambda m: (m["ts"] or 0))
+
+    tournaments = {}
+    for m in matches.values():
+        st = m.get("stage")
+        if not st or not st.get("id"):
+            continue
+        t = tournaments.setdefault(
+            st["id"],
+            {**st, "matches": 0},
+        )
+        t["matches"] += 1
+
+    return {
+        "generatedAt": int(time.time()),
+        "live": live,
+        "upcoming": upcoming,
+        "results": results[:60],
+        "tournaments": sorted(
+            tournaments.values(),
+            key=lambda t: (-(t.get("prizePool") or 0), t.get("title") or ""),
+        )[:12],
+    }
+
+
+def build_feed_background():
+    """Refresh the cached feed, keeping the old value if upstream fails."""
+    cached, _ = CACHE.fresh("feed")
+    try:
+        feed = build_feed()
+        CACHE.set("feed", feed, FEED_TTL)
+    except Exception as exc:  # noqa: BLE001
+        if cached is None:
+            CACHE.set(
+                "feed",
+                {
+                    "generatedAt": int(time.time()),
+                    "error": f"источник недоступен: {exc}",
+                    "live": [],
+                    "upcoming": [],
+                    "results": [],
+                    "tournaments": [],
+                },
+                5,
+            )
+
+
+def get_match_detail(match_id: str):
+    key = f"detail:{match_id}"
+    value, _ = CACHE.fresh(key)
+    if value is not None:
+        return value
+    payload = fetch_json(f"https://www.cybersport.ru/api/matches/{match_id}")
+    index = _index(payload.get("included"))
+    data = payload.get("data") or {}
+    rel = data.get("relationships") or {}
+
+    def players_for(key_rel):
+        out = []
+        refs = key_rel.get("data") if isinstance(key_rel, dict) else key_rel
+        for ref in refs or []:
+            tp = index.get(("match_participant_team_player", ref.get("id")))
+            if not tp:
+                continue
+            ta = tp.get("attributes") or {}
+            pref = _rel(tp, "player")
+            player = index.get(("player", (pref or {}).get("id"))) if pref else None
+            pa = (player or {}).get("attributes") or {}
+            csgo_ref = ((player or {}).get("relationships") or {}).get("csgoPlayer") or {}
+            csgo = index.get(("csgo_player", (csgo_ref.get("data") or {}).get("id"))) if csgo_ref else None
+            country = None
+            cref = ((player or {}).get("relationships") or {}).get("country")
+            if cref:
+                c = index.get(("country", (cref.get("data") or {}).get("id")))
+                if c:
+                    country = (c.get("attributes") or {}).get("code")
+            out.append(
+                {
+                    "id": (player or {}).get("id"),
+                    "nick": pa.get("nickname"),
+                    "name": " ".join(x for x in (pa.get("firstName"), pa.get("lastName")) if x),
+                    "country": country,
+                    "photo": pa.get("photo"),
+                    "age": pa.get("age"),
+                    "wins": pa.get("wins") or 0,
+                    "losses": pa.get("losses") or 0,
+                    "rating": ((csgo or {}).get("attributes") or {}).get("rating"),
+                    "position": ta.get("position"),
+                    "isTbd": bool(ta.get("isTbd")),
+                }
+            )
+        return out
+
+    p1 = _participant(index, rel, "participant1") or {}
+    p2 = _participant(index, rel, "participant2") or {}
+
+    def raw_participant(key):
+        ref = _rel(rel, key) or {}
+        return index.get(("match_participant", ref.get("id"))) or {}
+
+    maps = []
+    for item in payload.get("included") or []:
+        if item.get("type") != "match_game":
+            continue
+        a = item.get("attributes") or {}
+        map_ref = _rel(item, "map") or {}
+        map_obj = index.get(("discipline_map", map_ref.get("id")))
+        maps.append(
+            {
+                "name": ((map_obj or {}).get("attributes") or {}).get("name") or "?",
+                "s1": a.get("participant1Score"),
+                "s2": a.get("participant2Score"),
+                "walkover": bool(a.get("isWalkover")),
+            }
+        )
+
+    stream = None
+    for item in payload.get("included") or []:
+        if item.get("type") == "stream":
+            sa = item.get("attributes") or {}
+            stream = {"name": sa.get("name"), "platform": sa.get("platform"), "embed": sa.get("embedCode")}
+            break
+
+    detail = {
+        "id": match_id,
+        "attrs": data.get("attributes") or {},
+        "stage": _stage(index, rel),
+        "team1": (p1 or {}).get("team"),
+        "team2": (p2 or {}).get("team"),
+        "score1": (p1 or {}).get("score"),
+        "score2": (p2 or {}).get("score"),
+        "maps": maps,
+        "players1": players_for(_rel(raw_participant("participant1"), "teamPlayers")),
+        "players2": players_for(_rel(raw_participant("participant2"), "teamPlayers")),
+        "stream": stream,
+    }
+
+    CACHE.set(key, detail, DETAIL_TTL)
+    return detail
+
+
+def get_player_profile(player_id: str):
+    """Detailed player card: bio, teams, prize money and recent finished matches."""
+    key = f"player:{player_id}"
+    value, _ = CACHE.fresh(key)
+    if value is not None:
+        return value
+
+    payload = fetch_json(f"https://www.cybersport.ru/api/players/{player_id}")
+    index = _index(payload.get("included"))
+    data = payload.get("data") or {}
+    attrs = data.get("attributes") or {}
+
+    country = None
+    cref = _rel(data, "country")
+    if cref:
+        c = index.get(("country", cref.get("id")))
+        if c:
+            country = (c.get("attributes") or {}).get("title")
+
+    disciplines = []
+    for ref in _rel_list(data, "disciplines"):
+        d = index.get(("discipline", ref.get("id")))
+        if d:
+            disciplines.append((d.get("attributes") or {}).get("title"))
+
+    teams = []
+    for ref in _rel_list(data, "playerTeams"):
+        tp = index.get(("team_player", ref.get("id")))
+        if not tp:
+            continue
+        t = _team(index, _rel(tp, "team"))
+        if not t:
+            continue
+        ta = tp.get("attributes") or {}
+        t["wins"] = ta.get("wins") or 0
+        t["losses"] = ta.get("losses") or 0
+        teams.append(t)
+
+    matches = []
+    try:
+        mm = fetch_json(
+            f"https://www.cybersport.ru/api/matches"
+            f"?filter[playerId]={player_id}&page[limit]=15"
+        )
+        mindex = _index(mm.get("included"))
+        for m in mm.get("data") or []:
+            norm = normalize_match(m, mindex, set())
+            norm["winner"] = _finish_winner(norm)
+            matches.append(norm)
+    except Exception:  # noqa: BLE001
+        pass
+
+    profile = {
+        "id": data.get("id"),
+        "nick": attrs.get("nickname"),
+        "name": " ".join(x for x in (attrs.get("firstName"), attrs.get("lastName")) if x),
+        "age": attrs.get("age"),
+        "birthday": attrs.get("birthday"),
+        "photo": attrs.get("photo"),
+        "country": country,
+        "countryCode": attrs.get("countryCode"),
+        "prize": attrs.get("rewardSum") or 0,
+        "wins": attrs.get("wins") or 0,
+        "losses": attrs.get("losses") or 0,
+        "draws": attrs.get("draws") or 0,
+        "disciplines": disciplines,
+        "teams": teams,
+        "matches": matches,
+    }
+    CACHE.set(key, profile, DETAIL_TTL)
+    return profile
+
+
+def get_tournament(stage_id: str):
+    """Tournament overview: info, brackets, teams and all its matches."""
+    key = f"tour:{stage_id}"
+    value, _ = CACHE.fresh(key)
+    if value is not None:
+        return value
+
+    payload = fetch_json(
+        f"https://www.cybersport.ru/api/matches?filter[stage]={stage_id}&page[limit]=100"
+    )
+    index = _index(payload.get("included"))
+
+    matches = []
+    info = None
+    for m in payload.get("data") or []:
+        norm = normalize_match(m, index, set())
+        norm["winner"] = _finish_winner(norm)
+        matches.append(norm)
+        if info is None:
+            info = _stage(index, m)
+
+    teams = {}
+    brackets = []
+    for i in payload.get("included") or []:
+        if i.get("type") == "team":
+            t = _team(index, {"id": i["id"]})
+            if t:
+                teams[t["id"]] = t
+        elif i.get("type") == "stage_bracket":
+            name = (i.get("attributes") or {}).get("name")
+            if name and name not in brackets:
+                brackets.append(name)
+
+    matches.sort(key=lambda m: (m["ts"] or 0), reverse=True)
+
+    result = {
+        "id": stage_id,
+        "info": info,
+        "matches": matches,
+        "teams": sorted(teams.values(), key=lambda t: t.get("name") or ""),
+        "brackets": brackets,
+    }
+    CACHE.set(key, result, DETAIL_TTL)
+    return result
+
+
+def build_top_players(feed, limit=12):
+    """Rating board: best player ratings from the latest finished matches."""
+    recent = [m["id"] for m in (feed.get("results") or [])[:8]]
+    cache_key = "top:" + ",".join(recent)
+    cached = CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    best = {}
+    for match_id in recent:
+        try:
+            detail = get_match_detail(match_id)
+        except Exception:  # noqa: BLE001
+            continue
+        for side, team_key in (("players1", "team1"), ("players2", "team2")):
+            team = detail.get(team_key) or {}
+            for p in detail.get(side) or []:
+                rating = p.get("rating")
+                if rating is None or p.get("isTbd") or not p.get("nick"):
+                    continue
+                current = best.get(p["nick"])
+                if current and current["rating"] >= rating:
+                    continue
+                best[p["nick"]] = {
+                    "id": p.get("id"),
+                    "nick": p["nick"],
+                    "name": p.get("name") or "",
+                    "photo": p.get("photo"),
+                    "country": p.get("country"),
+                    "rating": rating,
+                    "team": team.get("name"),
+                    "logo": team.get("logo"),
+                    "matchId": match_id,
+                }
+
+    top = sorted(best.values(), key=lambda p: -p["rating"])[:limit]
+    CACHE.set(cache_key, top, DETAIL_TTL)
+    return top
+
+
+# --------------------------------------------------------------------------
+# http layer
+# --------------------------------------------------------------------------
+
+CONTENT_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".ico": "image/x-icon",
+}
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "MatchHub/1.0"
+
+    def log_message(self, fmt, *args):  # quieter logs
+        pass
+
+    # -- helpers ---------------------------------------------------------
+    def _send(self, code, body, ctype="text/plain; charset=utf-8", extra=None):
+        if isinstance(body, str):
+            body = body.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _json(self, payload, code=200):
+        self._send(code, json.dumps(payload, ensure_ascii=False), "application/json; charset=utf-8")
+
+    def _serve_file(self, path):
+        rel = os.path.relpath(os.path.abspath(path), os.path.abspath(WEB_DIR))
+        rel = rel.replace(os.sep, "/")
+        if rel in EMBEDDED:
+            body = EMBEDDED[rel].encode("utf-8")
+            ext = os.path.splitext(rel)[1].lower()
+            self._send(200, body, CONTENT_TYPES.get(ext, "application/octet-stream"))
+            return
+        if not os.path.isfile(path):
+            self._send(404, "not found")
+            return
+        ext = os.path.splitext(path)[1].lower()
+        with open(path, "rb") as fh:
+            body = fh.read()
+        self._send(200, body, CONTENT_TYPES.get(ext, "application/octet-stream"))
+
+    # -- routes ----------------------------------------------------------
+    def do_GET(self):  # noqa: N802
+        parsed = urllib.parse.urlparse(self.path)
+        route = parsed.path
+
+        if route in ("/", "/index.html"):
+            return self._serve_file(os.path.join(WEB_DIR, "index.html"))
+        if route.startswith("/assets/"):
+            safe = os.path.normpath(route).lstrip("/\\").replace("\\", "/")
+            full = os.path.join(WEB_DIR, safe)
+            if os.path.commonpath([os.path.abspath(full), os.path.abspath(WEB_DIR)]) != os.path.abspath(WEB_DIR):
+                return self._send(403, "forbidden")
+            return self._serve_file(full)
+        if route == "/favicon.ico":
+            return self._serve_file(os.path.join(WEB_DIR, "assets", "favicon.svg"))
+        if route == "/api/feed":
+            return self.handle_feed()
+        if route.startswith("/api/match/"):
+            return self.handle_detail(route.rsplit("/", 1)[-1])
+        if route.startswith("/api/player/"):
+            return self.handle_player(route.rsplit("/", 1)[-1])
+        if route.startswith("/api/tournament/"):
+            return self.handle_tournament(route.rsplit("/", 1)[-1])
+        if route == "/api/top":
+            return self.handle_top()
+        if route.startswith("/img/"):
+            return self.handle_image(route[len("/img/"):])
+        if route.startswith("/lpimg/"):
+            return self.handle_lp_image(route[len("/lpimg/"):])
+        return self._send(404, "not found")
+
+    def handle_feed(self):
+        feed, _ = CACHE.fresh("feed")
+        if feed is None or time.time() - feed.get("generatedAt", 0) > FEED_TTL:
+            threading.Thread(target=build_feed_background, daemon=True).start()
+            if feed is None:
+                build_feed_background()
+                feed, _ = CACHE.fresh("feed")
+        try:
+            feed = dict(feed)
+            feed["topPlayers"] = build_top_players(feed)
+        except Exception as exc:  # noqa: BLE001
+            feed = dict(feed or {})
+            feed["topPlayers"] = []
+            feed["warning"] = str(exc)
+        self._json(feed)
+
+    def handle_detail(self, match_id):
+        if not re.fullmatch(r"\d{4,12}", match_id or ""):
+            return self._send(400, "bad id")
+        try:
+            self._json(get_match_detail(match_id))
+        except urllib.error.HTTPError as exc:
+            self._json({"error": f"upstream {exc.code}"}, 502)
+        except Exception as exc:  # noqa: BLE001
+            self._json({"error": str(exc)}, 502)
+
+    def handle_player(self, player_id):
+        if not re.fullmatch(r"\d{1,12}", player_id or ""):
+            return self._send(400, "bad id")
+        try:
+            self._json(get_player_profile(player_id))
+        except urllib.error.HTTPError as exc:
+            self._json({"error": f"upstream {exc.code}"}, 502)
+        except Exception as exc:  # noqa: BLE001
+            self._json({"error": str(exc)}, 502)
+
+    def handle_tournament(self, stage_id):
+        if not re.fullmatch(r"\d{1,12}", stage_id or ""):
+            return self._send(400, "bad id")
+        try:
+            self._json(get_tournament(stage_id))
+        except urllib.error.HTTPError as exc:
+            self._json({"error": f"upstream {exc.code}"}, 502)
+        except Exception as exc:  # noqa: BLE001
+            self._json({"error": str(exc)}, 502)
+
+    def handle_top(self):
+        feed, _ = CACHE.fresh("feed") or ({}, 0)
+        try:
+            self._json({"players": build_top_players(feed or {})})
+        except Exception as exc:  # noqa: BLE001
+            self._json({"error": str(exc)}, 500)
+
+    def handle_image(self, path):
+        path = urllib.parse.unquote(path)
+        if not re.fullmatch(r"[0-9a-fA-F]{2}/[0-9a-fA-F\-\.]+\.(png|jpg|jpeg|webp|svg)", path):
+            return self._send(400, "bad path")
+        cached = IMG_CACHE.get(path)
+        if cached and time.time() - cached[0] < IMG_TTL:
+            data, ctype = cached[1], cached[2]
+        else:
+            try:
+                data = fetch_image(path)
+            except Exception:  # noqa: BLE001
+                return self._send(404, "no image")
+            ctype = "image/webp" if data[:4] == b"RIFF" else ("image/png" if data[:4] == b"\x89PNG" else "image/jpeg")
+            IMG_CACHE[path] = (time.time(), data, ctype)
+        self._send(200, data, ctype, {"Cache-Control": "public, max-age=86400"})
+
+    def handle_lp_image(self, path):
+        path = urllib.parse.unquote(path)
+        if not re.fullmatch(r"commons/images/[A-Za-z0-9_\-/\.%]+\.(png|jpg|jpeg|webp|svg)", path):
+            return self._send(400, "bad path")
+        cached = IMG_CACHE.get("lp:" + path)
+        if cached and time.time() - cached[0] < IMG_TTL:
+            data, ctype = cached[1], cached[2]
+        else:
+            try:
+                data = fetch_liquipedia_image(path)
+            except Exception:  # noqa: BLE001
+                return self._send(404, "no image")
+            ctype = "image/svg+xml" if data[:5] == b"<?xml" else (
+                "image/png" if data[:4] == b"\x89PNG" else "image/jpeg"
+            )
+            IMG_CACHE["lp:" + path] = (time.time(), data, ctype)
+        self._send(200, data, ctype, {"Cache-Control": "public, max-age=86400"})
+
+
+def main():
+    build_feed_background()
+    server = ThreadingHTTPServer((HOST, PORT), Handler)
+    print(f"CS2 match hub  ->  http://{HOST}:{PORT}")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nstopped")
+
+
+if __name__ == "__main__":
+    main()
